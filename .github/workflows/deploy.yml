@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  checks: read
 
 concurrency:
   group: deploy-production
@@ -18,53 +19,64 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Check required secrets
+      - name: Trigger Cloudflare Pages deploy hook (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_PAGES_DEPLOY_HOOK: ${{ secrets.CF_PAGES_DEPLOY_HOOK }}
         run: |
-          missing=()
-          [ -n "${CLOUDFLARE_API_TOKEN}" ] || missing+=("CLOUDFLARE_API_TOKEN")
-          [ -n "${CLOUDFLARE_ACCOUNT_ID}" ] || missing+=("CLOUDFLARE_ACCOUNT_ID")
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "ERROR: Missing required GitHub repository secrets: ${missing[*]}" >&2
+          if [ -z "${CF_PAGES_DEPLOY_HOOK}" ]; then
+            echo "ERROR: CF_PAGES_DEPLOY_HOOK secret is not configured. Add it to trigger manual deploys (pushes to main deploy automatically via Cloudflare Pages Git integration)." >&2
             exit 1
           fi
+          curl -fsS -X POST "${CF_PAGES_DEPLOY_HOOK}" >/dev/null
+          echo "Triggered Cloudflare Pages deploy hook for branch main."
+          sleep 10
 
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build production bundle
-        run: npm run build
-
-      - name: Deploy to Cloudflare Pages
+      - name: Wait for Cloudflare Pages deployment check
+        if: github.event_name == 'push'
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CI: "true"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_URL: https://api.github.com/repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs
         run: |
-          npx --yes wrangler@4 pages deploy dist/read-punjabi/browser \
-            --project-name="${{ vars.CF_PAGES_PROJECT || 'read-punjabi' }}" \
-            --branch=main \
-            --commit-hash="${{ github.sha }}"
+          for attempt in $(seq 1 60); do
+            resp=$(curl -fsS \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${CHECK_URL}")
 
-      - name: Smoke check deployed site
+            run_status=$(echo "${resp}" | jq -r '.check_runs[] | select(.name == "Cloudflare Pages") | .status' | head -n 1)
+            run_conclusion=$(echo "${resp}" | jq -r '.check_runs[] | select(.name == "Cloudflare Pages") | .conclusion // ""' | head -n 1)
+            details_url=$(echo "${resp}" | jq -r '.check_runs[] | select(.name == "Cloudflare Pages") | .details_url // ""' | head -n 1)
+
+            if [ "${run_status}" = "completed" ]; then
+              echo "Cloudflare Pages check completed with conclusion=${run_conclusion}"
+              [ -n "${details_url}" ] && echo "Deployment details: ${details_url}"
+              if [ "${run_conclusion}" != "success" ]; then
+                echo "ERROR: Cloudflare Pages deployment failed (${run_conclusion})." >&2
+                exit 1
+              fi
+              exit 0
+            fi
+
+            echo "Waiting for Cloudflare Pages check (attempt ${attempt}/60, status=${run_status:-pending})..."
+            sleep 10
+          done
+
+          echo "ERROR: Timed out waiting for Cloudflare Pages check run after 10 minutes." >&2
+          exit 1
+
+      - name: Smoke check live site
         env:
           SITE_URL: ${{ vars.SITE_URL || 'https://punjabi.sumrender.in' }}
         run: |
           for attempt in $(seq 1 12); do
             if curl -fsS "${SITE_URL}/" >/dev/null; then
-              echo "Deployed site is healthy at ${SITE_URL}"
+              echo "Smoke check passed: ${SITE_URL}/"
               exit 0
             fi
+            echo "Waiting for ${SITE_URL}/ (attempt ${attempt}/12)..."
             sleep 5
           done
-          echo "ERROR: Smoke check failed for ${SITE_URL}" >&2
+          echo "ERROR: Smoke check failed for ${SITE_URL}/" >&2
           exit 1
