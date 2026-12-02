@@ -1,0 +1,70 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check required secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=()
+          [ -n "${CLOUDFLARE_API_TOKEN}" ] || missing+=("CLOUDFLARE_API_TOKEN")
+          [ -n "${CLOUDFLARE_ACCOUNT_ID}" ] || missing+=("CLOUDFLARE_ACCOUNT_ID")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required GitHub repository secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CI: "true"
+        run: |
+          npx --yes wrangler@4 pages deploy dist/read-punjabi/browser \
+            --project-name="${{ vars.CF_PAGES_PROJECT || 'read-punjabi' }}" \
+            --branch=main \
+            --commit-hash="${{ github.sha }}"
+
+      - name: Smoke check deployed site
+        env:
+          SITE_URL: ${{ vars.SITE_URL || 'https://punjabi.sumrender.in' }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -fsS "${SITE_URL}/" >/dev/null; then
+              echo "Deployed site is healthy at ${SITE_URL}"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "ERROR: Smoke check failed for ${SITE_URL}" >&2
+          exit 1
