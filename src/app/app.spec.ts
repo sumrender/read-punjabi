@@ -223,6 +223,20 @@ describe('App', () => {
 
       expect(languageService().currentLanguage().langCode).toBe('pa');
     });
+
+    it('should keep Punjabi and strip query parameters for unknown lang values', async () => {
+      localStorage.clear();
+      history.replaceState(null, '', '/?lang=de&utm_source=test');
+
+      const fixture = boot();
+      await navigate(fixture, '/?lang=de&utm_source=test');
+
+      expect(languageService().currentLanguage().langCode).toBe('pa');
+
+      const canonical = headQuery('link[rel="canonical"]')?.getAttribute('href');
+      expect(canonical).toBe(`${SITE_ORIGIN}/`);
+      expect(canonical).not.toContain('?');
+    });
   });
 
   describe('document language markup', () => {
